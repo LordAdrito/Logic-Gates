@@ -5,6 +5,7 @@
 #include "httplib.h"
 #include "commands.h"
 #include "format.h"
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -94,10 +95,17 @@ int main() {
         reply(res);
     });
 
-    // Serves web/index.html at http://localhost:8080
+    // Serves web/index.html alongside the API.
     svr.set_mount_point("/", "./web");
 
-    std::cout << "Open http://localhost:8080 in your browser (Ctrl+C to stop)\n";
-    svr.listen("127.0.0.1", 8080);
+    // Cloud hosts (Render, Railway, etc.) assign a port via $PORT and expect
+    // the server to listen on 0.0.0.0. Locally, with no PORT set, this still
+    // runs on 127.0.0.1:8080 exactly as before.
+    const char* portEnv = std::getenv("PORT");
+    int port = portEnv ? std::atoi(portEnv) : 8080;
+    const char* host = portEnv ? "0.0.0.0" : "127.0.0.1";
+
+    std::cout << "Listening on " << host << ":" << port << " (Ctrl+C to stop)\n";
+    svr.listen(host, port);
     return 0;
 }
