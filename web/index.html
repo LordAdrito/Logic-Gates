@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Logic gate simulator</title>
+<style>
+  :root {
+    --paper: #e9eef2;
+    --grid: #d3dce4;
+    --ink: #1b2a41;
+    --ink-soft: #55657a;
+    --high: #e8590c;
+    --low: #3e6fb0;
+    --undef: #9aa5b1;
+    --panel: #f7f9fb;
+    --line: #c3cfda;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif;
+    color: var(--ink);
+    background: var(--paper);
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 14px;
+    padding: 10px 14px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+  }
+  header h1 { font-size: 1rem; margin: 0 6px 0 0; font-weight: 700; letter-spacing: 0.01em; }
+  .group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  button, select {
+    font: inherit;
+    font-size: 0.9rem;
+    color: var(--ink);
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 4px;
+    padding: 5px 10px;
+    cursor: pointer;
+  }
+  button:hover { border-color: var(--ink-soft); }
+  button.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--low); outline-offset: 2px; }
+  label { font-size: 0.85rem; color: var(--ink-soft); }
+  #status {
+    margin-left: auto;
+    font-size: 0.85rem;
+    color: var(--ink-soft);
+    min-height: 1.2em;
+  }
+  #stage { flex: 1; position: relative; min-height: 0; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .legend { display: flex; gap: 12px; font-size: 0.85rem; color: var(--ink-soft); }
+  .legend span::before {
+    content: "";
+    display: inline-block;
+    width: 10px; height: 10px;
+    border-radius: 50%;
+    margin-right: 5px;
+    vertical-align: -1px;
+    background: var(--c);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Logic gate simulator</h1>
+  <div class="group" id="tools"></div>
+  <div class="group">
+    <label for="pins">Inputs</label>
+    <select id="pins">
+      <option>2</option><option>3</option><option>4</option><option>5</option><option>6</option>
+    </select>
+  </div>
+  <div class="legend">
+    <span style="--c:var(--high)">High</span>
+    <span style="--c:var(--low)">Low</span>
+    <span style="--c:var(--undef)">Undefined</span>
+  </div>
+  <div id="status" role="status"></div>
+</header>
+<div id="stage"><canvas id="cv"></canvas></div>
+
+<script>
+const TYPES = ["SWITCH", "AND", "OR", "NOT", "NAND", "NOR", "XOR", "XNOR"];
+const GATE_W = 90;
+const PIN_R = 6;
+const HIT_R = 10;
+
+let state = { gates: [], wires: [] };
+let tool = null;          // gate type being placed
+let wiring = null;        // id of the gate whose output we are dragging a wire from
+let selected = null;      // { kind: "gate" | "wire", id }
+let drag = null;          // { id, dx, dy, moved }
+let mouse = { x: 0, y: 0 };
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const statusEl = document.getElementById("status");
+const pinsSel = document.getElementById("pins");
+const toolsEl = document.getElementById("tools");
+
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const colorOf = s => s === "HIGH" ? css("--high") : s === "LOW" ? css("--low") : css("--undef");
+
+function setStatus(t) { statusEl.textContent = t; }
+
+// ---------- talking to the C++ server ----------
+async function api(path) {
+  try {
+    const r = await fetch(path);
+    state = await r.json();
+    draw();
+  } catch (e) {
+    setStatus("Can't reach the server. Is ./server running?");
+  }
+}
+
+// ---------- toolbar ----------
+for (const t of TYPES) {
+  const b = document.createElement("button");
+  b.textContent = t === "SWITCH" ? "Switch" : t;
+  b.dataset.type = t;
+  b.onclick = () => {
+    tool = tool === t ? null : t;
+    wiring = null;
+    refreshTools();
+  };
+  toolsEl.appendChild(b);
+}
+function refreshTools() {
+  for (const b of toolsEl.children) b.classList.toggle("active", b.dataset.type === tool);
+  setStatus(tool ? "Click the canvas to place a " + tool.toLowerCase() + "." : "");
+  draw();
+}
+
+// ---------- geometry ----------
+const byId = id => state.gates.find(g => g.id === id);
+function size(g) { return { w: GATE_W, h: Math.max(50, g.pins * 26 + 14) }; }
+function pinPos(g, i) { const s = size(g); return { x: g.x, y: g.y + (s.h / (g.pins + 1)) * (i + 1) }; }
+function outPos(g) { const s = size(g); return { x: g.x + s.w, y: g.y + s.h / 2 }; }
+
+function wirePoints(w) {
+  const a = byId(w.from), b = byId(w.to);
+  if (!a || !b) return null;
+  return { p0: outPos(a), p3: pinPos(b, w.pin) };
+}
+function bez(p0, p3, t) {
+  const dx = Math.max(40, Math.abs(p3.x - p0.x) * 0.5);
+  const c1 = { x: p0.x + dx, y: p0.y }, c2 = { x: p3.x - dx, y: p3.y };
+  const u = 1 - t;
+  return {
+    x: u*u*u*p0.x + 3*u*u*t*c1.x + 3*u*t*t*c2.x + t*t*t*p3.x,
+    y: u*u*u*p0.y + 3*u*u*t*c1.y + 3*u*t*t*c2.y + t*t*t*p3.y
+  };
+}
+
+// ---------- drawing ----------
+function resize() {
+  const r = cv.getBoundingClientRect();
+  const d = window.devicePixelRatio || 1;
+  cv.width = r.width * d;
+  cv.height = r.height * d;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  draw();
+}
+window.addEventListener("resize", resize);
+
+function drawGrid(w, h) {
+  ctx.strokeStyle = css("--grid");
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x < w; x += 24) { ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, h); }
+  for (let y = 0; y < h; y += 24) { ctx.moveTo(0, y + 0.5); ctx.lineTo(w, y + 0.5); }
+  ctx.stroke();
+}
+
+function drawWire(p0, p3, color, width, dashed) {
+  const dx = Math.max(40, Math.abs(p3.x - p0.x) * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(p0.x, p0.y);
+  ctx.bezierCurveTo(p0.x + dx, p0.y, p3.x - dx, p3.y, p3.x, p3.y);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.setLineDash(dashed ? [6, 5] : []);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
+function draw() {
+  const r = cv.getBoundingClientRect();
+  ctx.clearRect(0, 0, r.width, r.height);
+  drawGrid(r.width, r.height);
+
+  // wires, colored by the signal they carry
+  for (const w of state.wires) {
+    const pts = wirePoints(w);
+    if (!pts) continue;
+    const src = byId(w.from);
+    const isSel = selected && selected.kind === "wire" && selected.id === w.id;
+    if (isSel) drawWire(pts.p0, pts.p3, css("--ink"), 7, false);
+    drawWire(pts.p0, pts.p3, colorOf(src.output), 3, src.output === "UNDEFINED");
+  }
+
+  // wire being dragged
+  if (wiring !== null) {
+    const g = byId(wiring);
+    if (g) drawWire(outPos(g), mouse, css("--ink-soft"), 2, true);
+  }
+
+  // gates
+  for (const g of state.gates) {
+    const s = size(g);
+    const isSel = selected && selected.kind === "gate" && selected.id === g.id;
+    ctx.fillStyle = "#fff";
+    ctx.strokeStyle = isSel ? css("--ink") : css("--ink-soft");
+    ctx.lineWidth = isSel ? 3 : 1.5;
+    ctx.beginPath();
+    ctx.roundRect(g.x, g.y, s.w, s.h, 6);
+    ctx.fill();
+    ctx.stroke();
+
+    // label
+    ctx.fillStyle = css("--ink");
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    if (g.type === "SWITCH") {
+      ctx.font = "600 13px system-ui, sans-serif";
+      ctx.fillText("Switch", g.x + s.w / 2, g.y + s.h / 2 - 9);
+      ctx.fillStyle = colorOf(g.output);
+      ctx.font = "700 15px system-ui, sans-serif";
+      ctx.fillText(g.output === "UNDEFINED" ? "?" : (g.output === "HIGH" ? "1" : "0"), g.x + s.w / 2, g.y + s.h / 2 + 10);
+    } else {
+      ctx.font = "700 15px system-ui, sans-serif";
+      ctx.fillText(g.type, g.x + s.w / 2, g.y + s.h / 2);
+    }
+
+    // input pins
+    for (let i = 0; i < g.pins; i++) {
+      const p = pinPos(g, i);
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, PIN_R, 0, Math.PI * 2);
+      ctx.fillStyle = wiring !== null ? css("--ink") : "#fff";
+      ctx.fill();
+      ctx.strokeStyle = css("--ink-soft");
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
+
+    // output pin, filled with the gate's current signal
+    const o = outPos(g);
+    ctx.beginPath();
+    ctx.arc(o.x, o.y, PIN_R + 1, 0, Math.PI * 2);
+    ctx.fillStyle = colorOf(g.output);
+    ctx.fill();
+    ctx.strokeStyle = css("--ink");
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  if (state.gates.length === 0 && !tool) {
+    ctx.fillStyle = css("--ink-soft");
+    ctx.textAlign = "center";
+    ctx.font = "15px system-ui, sans-serif";
+    ctx.fillText("Pick a gate above, then click here to place it.", r.width / 2, r.height / 2);
+  }
+}
+
+// ---------- hit testing ----------
+const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function hitOutput(p) {
+  for (let i = state.gates.length - 1; i >= 0; i--) {
+    const g = state.gates[i];
+    if (dist(p, outPos(g)) <= HIT_R) return g;
+  }
+  return null;
+}
+function hitPin(p) {
+  for (let i = state.gates.length - 1; i >= 0; i--) {
+    const g = state.gates[i];
+    for (let k = 0; k < g.pins; k++) if (dist(p, pinPos(g, k)) <= HIT_R) return { gate: g, pin: k };
+  }
+  return null;
+}
+function hitGate(p) {
+  for (let i = state.gates.length - 1; i >= 0; i--) {
+    const g = state.gates[i], s = size(g);
+    if (p.x >= g.x && p.x <= g.x + s.w && p.y >= g.y && p.y <= g.y + s.h) return g;
+  }
+  return null;
+}
+function hitWire(p) {
+  for (const w of state.wires) {
+    const pts = wirePoints(w);
+    if (!pts) continue;
+    for (let t = 0; t <= 1; t += 0.04) if (dist(p, bez(pts.p0, pts.p3, t)) <= 7) return w;
+  }
+  return null;
+}
+
+// ---------- mouse and keyboard ----------
+function pos(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+cv.addEventListener("mousedown", e => {
+  const p = pos(e);
+  mouse = p;
+
+  if (tool) {
+    const pins = tool === "SWITCH" || tool === "NOT" ? 0 : pinsSel.value;
+    api(`/addGate?type=${tool}&x=${Math.round(p.x - GATE_W / 2)}&y=${Math.round(p.y - 25)}&pins=${pins}`);
+    tool = null;
+    refreshTools();
+    return;
+  }
+
+  if (wiring !== null) {
+    const hit = hitPin(p);
+    if (hit) {
+      api(`/connect?from=${wiring}&to=${hit.gate.id}&pin=${hit.pin}`);
+      setStatus("");
+    } else {
+      setStatus("Wire cancelled. Click an input dot to finish a wire.");
+    }
+    wiring = null;
+    draw();
+    return;
+  }
+
+  const out = hitOutput(p);
+  if (out) {
+    wiring = out.id;
+    selected = null;
+    setStatus("Now click an input dot on another gate (or anywhere else to cancel).");
+    draw();
+    return;
+  }
+
+  const g = hitGate(p);
+  if (g) {
+    selected = { kind: "gate", id: g.id };
+    drag = { id: g.id, dx: p.x - g.x, dy: p.y - g.y, moved: false };
+    setStatus("Delete removes the selected gate.");
+    draw();
+    return;
+  }
+
+  const w = hitWire(p);
+  if (w) {
+    selected = { kind: "wire", id: w.id };
+    setStatus("Delete removes the selected wire.");
+  } else {
+    selected = null;
+    setStatus("");
+  }
+  draw();
+});
+
+cv.addEventListener("mousemove", e => {
+  mouse = pos(e);
+  if (drag) {
+    const g = byId(drag.id);
+    if (g) {
+      const nx = mouse.x - drag.dx, ny = mouse.y - drag.dy;
+      if (Math.abs(nx - g.x) + Math.abs(ny - g.y) > 2) drag.moved = true;
+      g.x = Math.round(nx);
+      g.y = Math.round(ny);
+    }
+    draw();
+  } else if (wiring !== null) {
+    draw();
+  }
+});
+
+window.addEventListener("mouseup", () => {
+  if (!drag) return;
+  const g = byId(drag.id);
+  if (g) {
+    if (drag.moved) {
+      api(`/moveGate?id=${g.id}&x=${g.x}&y=${g.y}`);
+    } else if (g.type === "SWITCH") {
+      api(`/setSwitch?id=${g.id}&value=${g.output === "HIGH" ? "LOW" : "HIGH"}`);
+    }
+  }
+  drag = null;
+});
+
+window.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    tool = null; wiring = null; selected = null;
+    refreshTools();
+    return;
+  }
+  if ((e.key === "Delete" || e.key === "Backspace") && selected) {
+    if (selected.kind === "gate") api(`/deleteGate?id=${selected.id}`);
+    else api(`/disconnect?wire=${selected.id}`);
+    selected = null;
+    setStatus("");
+  }
+});
+
+resize();
+api("/state");
+</script>
+</body>
+</html>
