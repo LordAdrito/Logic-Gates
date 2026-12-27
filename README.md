@@ -4,7 +4,7 @@
  
 Drag gates onto a canvas, wire them together, flip switches, and watch signals flow through your circuit in real time. Every click is evaluated by a C++ engine on the server, not faked in JavaScript.
  
-**[▶ Try it live](https://bitfoundry-uovg.onrender.com)** (works on phones too)
+**[▶ Try it live](https://bitfoundry-uovg.onrender.com)** 
  
 > Hosted on a free tier, so if nobody has visited in a while the first load can take a few seconds to wake up.
  
