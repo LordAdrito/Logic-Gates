@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Logic gate simulator</title>
 <style>
   :root {
@@ -18,6 +18,7 @@
   }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
+  body { height: 100dvh; overflow: hidden; -webkit-tap-highlight-color: transparent; }
   body {
     font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif;
     color: var(--ink);
@@ -36,6 +37,15 @@
   }
   header h1 { font-size: 1rem; margin: 0 6px 0 0; font-weight: 700; letter-spacing: 0.01em; }
   .group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  #tools {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    max-width: 100%;
+    min-width: 0;
+    scrollbar-width: none;
+  }
+  #tools::-webkit-scrollbar { display: none; }
   button, select {
     font: inherit;
     font-size: 0.9rem;
@@ -45,10 +55,17 @@
     border-radius: 4px;
     padding: 5px 10px;
     cursor: pointer;
+    flex: none;
+    touch-action: manipulation;
+    -webkit-user-select: none;
+    user-select: none;
   }
   button:hover { border-color: var(--ink-soft); }
   button.active { background: var(--ink); color: #fff; border-color: var(--ink); }
   button:focus-visible, select:focus-visible { outline: 2px solid var(--low); outline-offset: 2px; }
+  button.danger { color: #a33; border-color: #d9b3b3; }
+  button.danger:hover { border-color: #a33; }
+  button:disabled { opacity: 0.4; cursor: default; }
   label { font-size: 0.85rem; color: var(--ink-soft); }
   #status {
     margin-left: auto;
@@ -57,7 +74,29 @@
     min-height: 1.2em;
   }
   #stage { flex: 1; position: relative; min-height: 0; }
-  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; -webkit-touch-callout: none; user-select: none; }
+  /* Desktop: the Inputs picker and Delete/Clear sit inline in the header */
+  #bar { display: contents; }
+  button.confirm { background: #a33; color: #fff; border-color: #a33; }
+
+  /* Phones: compact header, big tap targets, action bar pinned to the bottom (thumb reach) */
+  @media (max-width: 640px) {
+    body { padding-bottom: calc(60px + env(safe-area-inset-bottom, 0px)); }
+    header { padding: 8px 10px; gap: 6px 10px; }
+    header h1 { flex: 1 1 auto; margin: 0; font-size: 0.95rem; }
+    header .legend { order: 1; gap: 8px; font-size: 0.75rem; }
+    #tools { order: 2; width: 100%; }
+    #status { order: 3; width: 100%; margin-left: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    button { font-size: 0.95rem; padding: 8px 12px; min-height: 40px; }
+    select { font-size: 16px; padding: 8px 10px; min-height: 44px; } /* 16px stops iOS zooming in on focus */
+    #bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      position: fixed; left: 0; right: 0; bottom: 0; z-index: 5;
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+      background: var(--panel); border-top: 1px solid var(--line);
+    }
+    #bar button { min-height: 44px; min-width: 84px; }
+  }
   .legend { display: flex; gap: 12px; font-size: 0.85rem; color: var(--ink-soft); }
   .legend span::before {
     content: "";
@@ -74,11 +113,17 @@
 <header>
   <h1>Logic gate simulator</h1>
   <div class="group" id="tools"></div>
-  <div class="group">
-    <label for="pins">Inputs</label>
-    <select id="pins">
-      <option>2</option><option>3</option><option>4</option><option>5</option><option>6</option>
-    </select>
+  <div id="bar">
+    <div class="group">
+      <label for="pins">Inputs</label>
+      <select id="pins">
+        <option>2</option><option>3</option><option>4</option><option>5</option><option>6</option>
+      </select>
+    </div>
+    <div class="group" id="actions">
+      <button id="del" class="danger" disabled>Delete</button>
+      <button id="clear" class="danger" disabled>Clear</button>
+    </div>
   </div>
   <div class="legend">
     <span style="--c:var(--high)">High</span>
@@ -101,12 +146,16 @@ let wiring = null;        // id of the gate whose output we are dragging a wire 
 let selected = null;      // { kind: "gate" | "wire", id }
 let drag = null;          // { id, dx, dy, moved }
 let mouse = { x: 0, y: 0 };
+let hitR = HIT_R, wireR = 7;   // bigger hit areas for fingers than for a mouse
+const V = matchMedia("(pointer: coarse)").matches ? "Tap" : "Click";
 
 const cv = document.getElementById("cv");
 const ctx = cv.getContext("2d");
 const statusEl = document.getElementById("status");
 const pinsSel = document.getElementById("pins");
 const toolsEl = document.getElementById("tools");
+const delBtn = document.getElementById("del");
+const clearBtn = document.getElementById("clear");
 
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
 const colorOf = s => s === "HIGH" ? css("--high") : s === "LOW" ? css("--low") : css("--undef");
@@ -138,7 +187,7 @@ for (const t of TYPES) {
 }
 function refreshTools() {
   for (const b of toolsEl.children) b.classList.toggle("active", b.dataset.type === tool);
-  setStatus(tool ? "Click the canvas to place a " + tool.toLowerCase() + "." : "");
+  setStatus(tool ? V + " the canvas to place a " + tool.toLowerCase() + "." : "");
   draw();
 }
 
@@ -172,7 +221,7 @@ function resize() {
   ctx.setTransform(d, 0, 0, d, 0, 0);
   draw();
 }
-window.addEventListener("resize", resize);
+new ResizeObserver(resize).observe(document.getElementById("stage"));
 
 function drawGrid(w, h) {
   ctx.strokeStyle = css("--grid");
@@ -196,6 +245,7 @@ function drawWire(p0, p3, color, width, dashed) {
 }
 
 function draw() {
+  updateButtons();
   const r = cv.getBoundingClientRect();
   ctx.clearRect(0, 0, r.width, r.height);
   drawGrid(r.width, r.height);
@@ -270,7 +320,7 @@ function draw() {
     ctx.fillStyle = css("--ink-soft");
     ctx.textAlign = "center";
     ctx.font = "15px system-ui, sans-serif";
-    ctx.fillText("Pick a gate above, then click here to place it.", r.width / 2, r.height / 2);
+    ctx.fillText("Pick a gate above, then " + V.toLowerCase() + " here to place it.", r.width / 2, r.height / 2);
   }
 }
 
@@ -280,14 +330,14 @@ const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 function hitOutput(p) {
   for (let i = state.gates.length - 1; i >= 0; i--) {
     const g = state.gates[i];
-    if (dist(p, outPos(g)) <= HIT_R) return g;
+    if (dist(p, outPos(g)) <= hitR) return g;
   }
   return null;
 }
 function hitPin(p) {
   for (let i = state.gates.length - 1; i >= 0; i--) {
     const g = state.gates[i];
-    for (let k = 0; k < g.pins; k++) if (dist(p, pinPos(g, k)) <= HIT_R) return { gate: g, pin: k };
+    for (let k = 0; k < g.pins; k++) if (dist(p, pinPos(g, k)) <= hitR) return { gate: g, pin: k };
   }
   return null;
 }
@@ -302,7 +352,7 @@ function hitWire(p) {
   for (const w of state.wires) {
     const pts = wirePoints(w);
     if (!pts) continue;
-    for (let t = 0; t <= 1; t += 0.04) if (dist(p, bez(pts.p0, pts.p3, t)) <= 7) return w;
+    for (let t = 0; t <= 1; t += 0.04) if (dist(p, bez(pts.p0, pts.p3, t)) <= wireR) return w;
   }
   return null;
 }
@@ -313,7 +363,17 @@ function pos(e) {
   return { x: e.clientX - r.left, y: e.clientY - r.top };
 }
 
-cv.addEventListener("mousedown", e => {
+function selectedHint(what) {
+  return V === "Tap" ? `Selected ${what}. Tap Delete to remove it.`
+                     : `Selected ${what}. Press Delete or use the Delete button.`;
+}
+
+cv.addEventListener("pointerdown", e => {
+  if (!e.isPrimary || (e.pointerType === "mouse" && e.button !== 0)) return;
+  const touch = e.pointerType !== "mouse";
+  hitR = touch ? 14 : HIT_R;
+  wireR = touch ? 14 : 7;
+  cv.setPointerCapture(e.pointerId);
   const p = pos(e);
   mouse = p;
 
@@ -331,7 +391,7 @@ cv.addEventListener("mousedown", e => {
       api(`/connect?from=${wiring}&to=${hit.gate.id}&pin=${hit.pin}`);
       setStatus("");
     } else {
-      setStatus("Wire cancelled. Click an input dot to finish a wire.");
+      setStatus("Wire cancelled. " + V + " an input dot to finish a wire.");
     }
     wiring = null;
     draw();
@@ -342,7 +402,7 @@ cv.addEventListener("mousedown", e => {
   if (out) {
     wiring = out.id;
     selected = null;
-    setStatus("Now click an input dot on another gate (or anywhere else to cancel).");
+    setStatus("Now " + V.toLowerCase() + " an input dot on another gate (or anywhere else to cancel).");
     draw();
     return;
   }
@@ -351,7 +411,7 @@ cv.addEventListener("mousedown", e => {
   if (g) {
     selected = { kind: "gate", id: g.id };
     drag = { id: g.id, dx: p.x - g.x, dy: p.y - g.y, moved: false };
-    setStatus("Delete removes the selected gate.");
+    setStatus(selectedHint("gate"));
     draw();
     return;
   }
@@ -359,7 +419,7 @@ cv.addEventListener("mousedown", e => {
   const w = hitWire(p);
   if (w) {
     selected = { kind: "wire", id: w.id };
-    setStatus("Delete removes the selected wire.");
+    setStatus(selectedHint("wire"));
   } else {
     selected = null;
     setStatus("");
@@ -367,7 +427,7 @@ cv.addEventListener("mousedown", e => {
   draw();
 });
 
-cv.addEventListener("mousemove", e => {
+cv.addEventListener("pointermove", e => {
   mouse = pos(e);
   if (drag) {
     const g = byId(drag.id);
@@ -383,7 +443,7 @@ cv.addEventListener("mousemove", e => {
   }
 });
 
-window.addEventListener("mouseup", () => {
+window.addEventListener("pointerup", () => {
   if (!drag) return;
   const g = byId(drag.id);
   if (g) {
@@ -396,18 +456,52 @@ window.addEventListener("mouseup", () => {
   drag = null;
 });
 
+window.addEventListener("pointercancel", () => { drag = null; draw(); });
+
+// ---------- Delete and Clear buttons ----------
+function updateButtons() {
+  delBtn.disabled = !selected;
+  clearBtn.disabled = state.gates.length === 0;
+}
+
+function deleteSelected() {
+  if (!selected) return;
+  if (selected.kind === "gate") api(`/deleteGate?id=${selected.id}`);
+  else api(`/disconnect?wire=${selected.id}`);
+  selected = null;
+  setStatus("");
+  updateButtons();
+}
+delBtn.onclick = deleteSelected;
+
+// Clear asks for a second tap instead of a pop-up dialog (friendlier on phones).
+let clearTimer = null;
+function resetClearButton() {
+  clearTimeout(clearTimer);
+  clearTimer = null;
+  clearBtn.textContent = "Clear";
+  clearBtn.classList.remove("confirm");
+}
+clearBtn.onclick = () => {
+  if (clearTimer) {
+    resetClearButton();
+    tool = null; wiring = null; selected = null;
+    api("/clear");
+    refreshTools();
+    return;
+  }
+  clearBtn.textContent = "Tap again";
+  clearBtn.classList.add("confirm");
+  clearTimer = setTimeout(resetClearButton, 3000);
+};
+
 window.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     tool = null; wiring = null; selected = null;
     refreshTools();
     return;
   }
-  if ((e.key === "Delete" || e.key === "Backspace") && selected) {
-    if (selected.kind === "gate") api(`/deleteGate?id=${selected.id}`);
-    else api(`/disconnect?wire=${selected.id}`);
-    selected = null;
-    setStatus("");
-  }
+  if ((e.key === "Delete" || e.key === "Backspace") && selected) deleteSelected();
 });
 
 resize();
